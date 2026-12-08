@@ -1391,16 +1391,20 @@ export class Kernel {
 				?? (this.camera.enabled ? this.camera.restoreMismatch(restore.devices?.camera) : null);
 			if (why) throw new Error(`snapshot: ${why}`);
 			// Check every overlay now; they are loaded only once the restore cannot fail (after loadSnapshot), so that a refused restore leaves the caller's disks as they were.
+			// A loop, not a closure: one would keep `restore`, and with it the snapshot's memory, as long as the kernel runs.
 			const seen = new Set<CowDisk>();
-			loads = this.block.disks.map((d, i) => {
+			for (const [i, d] of this.block.disks.entries()) {
 				const overlay = restore.disks[i]?.overlay;
-				if (overlay === undefined || !(d instanceof CowDisk)) return null;
+				if (overlay === undefined || !(d instanceof CowDisk)) {
+					loads.push(null);
+					continue;
+				}
 				try {
 					if (seen.has(d)) throw new Error("the same CowDisk is given for another disk");
 					seen.add(d);
-					return { disk: d, blocks: d.checkSnapshotOverlay(overlay) };
+					loads.push({ disk: d, blocks: d.checkSnapshotOverlay(overlay) });
 				} catch (e) { throw new Error(`snapshot: disk wd${String.fromCharCode(97 + i)}: ${(e as Error).message}`, { cause: e }); }
-			});
+			}
 		}
 		const memoryMiB = restore ? restore.memory.byteLength / 1048576 : this.opts.memoryMiB ?? 2048;
 		const bundled = bundledBoot(module);
@@ -1492,6 +1496,7 @@ export class Kernel {
 			if (signal?.aborted) throw new Error("aborted");
 			// Into the given disks: the caller's CowDisk objects and their options stay in use.
 			for (const l of loads) l?.disk.loadSnapshotOverlay(l.blocks);
+			loads = [];
 		}
 		// After a snapshot's memory: a saved kernel may have been sampling.
 		if (this.opts.profile) {
