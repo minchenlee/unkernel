@@ -148,7 +148,8 @@ parts that are easy to get wrong.
   `hold(snapshot, signal)` (with `commit`) replaces the stop after a
   successful commit: the kernel stays at its consistent point, with no
   timeout, until the value it returns settles: "continue" goes on as after
-  a snapshot without `stop`,
+  a snapshot without `stop` (the stored snapshot is stale from then on,
+  unless `forkDisks` kept its disks' overlays),
   "stop", anything else or a rejection stops there; snapshot() resolves
   with the snapshot once the hold ends, also when the kernel ends meanwhile
   (`signal` aborts; the snapshot is good). While it waits the guest runs
