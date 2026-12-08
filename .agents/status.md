@@ -349,8 +349,8 @@ Open:
     in-memory CowDisk overlays, restored independently on the same base
     images. vsock sessions and guest TCP
     connections do not survive a restore (the guest's ends are reset), but
-    host file systems do, with their open files (in worker mode only with
-    `commit`: other worker-mode snapshots refuse while anything is
+    host file systems do, with their open files (in worker mode a
+    snapshot waits as one with `commit` does while anything is
     mounted). Next, roughly in order:
     - **Persistent disk forks**: retain versions of writable disk state
       for backends that write to persistent storage.
@@ -417,7 +417,7 @@ Open:
   of V registers, AES, PMULL, SHA1, SHA256 and SHA512 (vec.zig); the
   other generic ops (among them the scalar AdvSIMD FP forms, pairwise and
   across-lanes FP, FMULX, FABD, FACGE/FACGT, the reciprocal estimates and
-  steps, FRINT*, the other FCVT* and, without fused multiply-adds, the 2D
+  steps, vector FRINT*, the other vector FCVT* and, without fused multiply-adds, the 2D
   FMLA/FMLS, and conversions)
   are calls of the reference interpreter through the kernel's function
   table, with the module's registers spilled around them (2026-11-24).
