@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // The worker's side of createKernel({ worker: true }): wait for the boot
-// message, load, compile and boot the kernel with createKernelOn() (so
+// message, load, compile and boot the kernel with bootWorkerKernel() (so
 // defaults, progress and errors are those of inline mode), and serve the
 // owner's messages (worker-protocol.ts). Universal: a platform binding
 // (js/node/worker-entry.ts) supplies the port and the file reader.
@@ -28,7 +28,7 @@
 // owners that send messages anyway.
 
 import { diskState, type DeviceRegistry, type DiskState } from "./devices.ts";
-import { createKernelOn, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
+import { bootWorkerKernel, type InstanceStats, type KernelInstance, type Platform } from "./instance.ts";
 import type { ExitResult, Kernel } from "./kernel.ts";
 import { CowDisk, type BlockDevice } from "./block.ts";
 import { OpfsDisk } from "./opfs-disk.ts";
@@ -432,7 +432,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 		const restore = spec.restore && receivedSnapshot(spec.restore);
 		spec.restore = undefined;
 		try {
-			vm = await createKernelOn({
+			vm = await bootWorkerKernel({
 				defaultKernel: () => { throw new BootError("boot", "the worker was not told where the kernel is"); },
 				readFile: options.readFile,
 				devices: options.devices,
@@ -449,11 +449,14 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					post({ t: "disk-error", index, error: { name: e?.name ?? "Error", message: e?.message ?? String(err), stack: e?.stack } });
 				},
 				kernel: spec.kernel,
+				kernelFetch: spec.kernelFetch,
 				initrd: spec.initrd,
 				cmdline: spec.cmdline,
 				memoryMiB: spec.memoryMiB,
 				memoryFallbackMiB: spec.memoryFallbackMiB,
 				memory64: spec.memory64,
+				zram: spec.zram,
+				zswap: spec.zswap,
 				jit: spec.jit,
 				aslr: spec.aslr,
 				cpus: spec.cpus,

@@ -176,7 +176,8 @@ static int failures;
  * instruction only this feature defines, on x0, x1, d0/v0, v1 and the
  * stack; it must raise SIGILL exactly when the feature is not listed. Any
  * other HWCAP bit (SVE, PAC, ...) must never be set, and AT_HWCAP2 and
- * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics".
+ * AT_HWCAP3 are 0. kw.isa= also takes "lse" for "atomics" and "dotprod"
+ * for "asimddp".
  */
 static const struct a64_feat {
 	const char *name;
@@ -195,6 +196,7 @@ static const struct a64_feat {
 	{ "cpuid", 1UL << 11, 0, 0xd5380600 },	/* mrs x0, id_aa64isar0_el1 */
 	{ "jscvt", 1UL << 13, 1, 0x1e7e0000 },	/* fjcvtzs w0, d0 */
 	{ "sha3",  1UL << 17, 1, 0xce618c00 },	/* rax1 v0.2d, v0.2d, v1.2d */
+	{ "asimddp", 1UL << 20, 1, 0x4e819420 },	/* sdot v0.4s, v1.16b, v1.16b */
 	{ "sha512", 1UL << 21, 1, 0xcec08020 },	/* sha512su0 v0.2d, v1.2d */
 };
 #define NFEAT (int)(sizeof(a64_feats) / sizeof(a64_feats[0]))
@@ -204,6 +206,8 @@ static int feat_find(const char *name, size_t len)
 {
 	if (len == 3 && !strncmp(name, "lse", 3))
 		name = "atomics", len = 7;
+	if (len == 7 && !strncmp(name, "dotprod", 7))
+		name = "asimddp", len = 7;
 	for (int i = 0; i < NFEAT; i++)
 		if (strlen(a64_feats[i].name) == len && !strncmp(a64_feats[i].name, name, len))
 			return i;
@@ -408,8 +412,8 @@ static void isa_checks(void)
 	      "cpuinfo Features: %s (kw.isa=%s); AT_HWCAP %#lx (want %#lx)", feats, mask, hwcap, hw_want);
 	/*
 	 * ID_AA64ISAR0_EL1 (kwemu's answer) says what AT_HWCAP says: AES (2 with
-	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3; SHA512
-	 * only together with SHA2 (kw.isa=-sha2 drops both).
+	 * PMULL), SHA1, SHA2 (2 with SHA512), CRC32, Atomic (2), SHA3, DP
+	 * (asimddp); SHA512 only together with SHA2 (kw.isa=-sha2 drops both).
 	 */
 	if (hwcap & (1UL << 11)) {
 		unsigned long isar0 = MRS(id_aa64isar0_el1), want_isar0 = 0;
@@ -428,6 +432,8 @@ static void isa_checks(void)
 			want_isar0 |= 2UL << 20;
 		if (hwcap & (1UL << 17))
 			want_isar0 |= 1UL << 32;
+		if (hwcap & (1UL << 20))
+			want_isar0 |= 1UL << 44;
 		CHECK(isar0 == want_isar0 && (!(hwcap & (1UL << 21)) || (hwcap & (1UL << 6))),
 		      "ID_AA64ISAR0_EL1 %#lx matches AT_HWCAP (want %#lx); SHA512 only with SHA2", isar0, want_isar0);
 	}
@@ -1235,6 +1241,52 @@ static int kat_lse(void)
 	return ok;
 }
 
+/* Dot product (FEAT_DotProd): d = insn(d, n, m) on whole q registers. */
+#define DP3(fn, insn) static void fn(uint8_t *d, const uint8_t *n, const uint8_t *m) { \
+	__asm__ volatile(".arch_extension dotprod\n\tldr q0, [%0]\n\tldr q1, [%1]\n\tldr q2, [%2]\n\t" insn "\n\tstr q0, [%0]" \
+			 : : "r"(d), "r"(n), "r"(m) : "v0", "v1", "v2", "memory"); }
+DP3(dp_sdot_4s, "sdot v0.4s, v1.16b, v2.16b")
+DP3(dp_udot_2s, "udot v0.2s, v1.8b, v2.8b")
+DP3(dp_sdot_e3, "sdot v0.4s, v1.16b, v2.4b[3]")
+DP3(dp_udot_e1, "udot v0.2s, v1.8b, v2.4b[1]")
+
+static int kat_dotprod(void)
+{
+	static const struct {
+		void (*fn)(uint8_t *, const uint8_t *, const uint8_t *);
+		int u, q, idx;	/* idx -1: vector */
+	} f[] = {
+		{ dp_sdot_4s, 0, 1, -1 }, { dp_udot_2s, 1, 0, -1 }, { dp_sdot_e3, 0, 1, 3 }, { dp_udot_e1, 1, 0, 1 },
+	};
+	uint32_t seed = 12345;
+	int ok = 1;
+
+	for (int t = 0; t < 64; t++)
+		for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+			uint8_t d[16], n[16], m[16], want[16];
+
+			for (int j = 0; j < 16; j++) {
+				seed = seed * 1103515245 + 12345;
+				n[j] = t < 2 ? (t ? 0xff : 0x80) : seed >> 24;
+				m[j] = t < 2 ? (t ? 0xff : 0x80) : seed >> 16;
+				d[j] = t < 4 ? 0xff : seed >> 8;
+			}
+			for (int e = 0; e < 4; e++) {
+				int64_t sum = cx_get32(d + 4 * e);
+
+				for (int k = 0; k < 4; k++) {
+					int a = n[4 * e + k], b = m[4 * (f[i].idx < 0 ? e : f[i].idx) + k];
+
+					sum += f[i].u ? (int64_t)a * b : (int64_t)(int8_t)a * (int8_t)b;
+				}
+				cx_put32(want + 4 * e, f[i].q || e < 2 ? (uint32_t)sum : 0);
+			}
+			f[i].fn(d, n, m);
+			ok &= !memcmp(d, want, 16);
+		}
+	return ok;
+}
+
 /* fn() (1 = right, 0 = wrong), or minus the signal it raised. */
 static int guarded(int (*fn)(void))
 {
@@ -1267,6 +1319,7 @@ static void crypto_checks(void)
 		{ "crc32", "CRC-32 and CRC-32C of \"123456789\" by B, H, W, X", 1UL << 7, kat_crc32 },
 		{ "atomics", "LSE: LD<op> of each kind, STADD, SWP, CAS and CASP known answers", 1UL << 8, kat_lse },
 		{ "sha3", "SHA3-256 of \"\" and \"abc\", SHAKE128 of \"\" (Keccak-f[1600] on EOR3, RAX1, XAR, BCAX)", 1UL << 17, kat_sha3 },
+		{ "asimddp", "SDOT, UDOT (vector, by element) against a C model, extremes and wrapping", 1UL << 20, kat_dotprod },
 		{ "sha512", "SHA-512 of FIPS 180 \"abc\" and the 2-block message", 1UL << 21, kat_sha512 },
 	};
 	unsigned long hwcap = getauxval(AT_HWCAP);
@@ -3759,7 +3812,9 @@ static int psi_fires(int psi)
 static void park_checks(void)
 {
 	struct park_info p = { 0 }, first;
+	siginfo_t si = { 0 };
 	int fds[PK_N][2], st[PK_N], bad_cycles = 0, ok_children = 0, i, n = 0, psi, fired = 0;
+	unsigned int users = PK_N + 1;	/* the children and this process */
 	unsigned long long us_sum = 0, us_max = 0;
 	volatile int *shared;
 	pid_t pid[PK_N];
@@ -3801,6 +3856,13 @@ static void park_checks(void)
 			us_max = p.us;
 	}
 
+	/*
+	 * The nanosleep child's 0.6 s spans many cycles, but on a loaded host
+	 * the 20 cycles can take longer: then it exited before the last one,
+	 * which did not count it.
+	 */
+	if (!waitid(P_PID, pid[PK_SLEEP], &si, WEXITED | WNOHANG | WNOWAIT) && si.si_pid)
+		users--;
 	shared[0] = 1;
 	syscall(SYS_futex, &shared[0], FUTEX_WAKE, 1, NULL, NULL, 0);
 	for (i = 0; i < PK_N; i++)
@@ -3816,11 +3878,11 @@ static void park_checks(void)
 	}
 	if (psi >= 0)
 		fired = psi_fires(psi);
-	CHECK(!bad_cycles && ok_children == PK_N && p.users >= PK_N + 1 && p.kthreads > 0 && fired,
-	      "park: %d/20 cycles (%u user tasks, %u kernel threads, %llu us mean, %llu us max); "
+	CHECK(!bad_cycles && ok_children == PK_N && p.users >= users && p.kthreads > 0 && fired,
+	      "park: %d/20 cycles (%u user tasks (want %u), %u kernel threads, %llu us mean, %llu us max); "
 	      "read, poll, nanosleep, futex restarted, epoll_wait EINTR %d times, hot() in user mode: %d/%d children ok; "
 	      "PSI trigger %s",
-	      n, p.users, p.kthreads, n ? us_sum / n : 0, us_max, shared[1], ok_children, PK_N,
+	      n, p.users, users, p.kthreads, n ? us_sum / n : 0, us_max, shared[1], ok_children, PK_N,
 	      psi < 0 ? "REFUSED" : fired ? "held, fired after the cycles" : "held, DID NOT FIRE after the cycles");
 	if (psi >= 0)
 		close(psi);
@@ -3865,30 +3927,50 @@ static int cg_set(const char *dir, const char *name, const char *val)
 }
 
 /*
+ * A vfork child that counts in n[0] between syscalls until killed, its pid
+ * in n[1], while its parent waits in wait_for_vfork_done().
+ */
+static void freeze_vfork(volatile unsigned long *n)
+{
+	prctl(PR_SET_NAME, "kwfrz-vfork");
+	if (vfork() == 0) {
+		n[1] = getpid();
+		for (;;) {
+			getppid();
+			n[0]++;
+		}
+	}
+	_exit(0);
+}
+
+/*
  * The cgroup v2 freezer across park cycles (park.c, kernel/signal.c): a
  * frozen task leaves its trap to park and must trap again however the
  * cycle ends. Two frozen children count in a busy loop; their counts must
  * stay still across a cycle that completes and across one that fails
  * because a stopped child cannot park (-EBUSY after 2 s), and the cgroup
- * stays frozen.
+ * stays frozen. A vfork child frozen in a second cgroup counts too: it must
+ * stay in its trap, since it cannot park before its exec or exit (park.c),
+ * and its count must stay still across the cycle that fails.
  */
 static void park_freeze_check(void)
 {
 	const char *root = "/tmp/kwtest-cg", *dir = "/tmp/kwtest-cg/frozen";
+	const char *vdir = "/tmp/kwtest-cg/vfork";
 	struct park_info done = { 0 }, failed = { 0 };
 	volatile unsigned long *n;
-	unsigned long n0 = 0, n1[2] = { 0 }, n2[2] = { 0 };
+	unsigned long n0 = 0, n1[3] = { 0 }, n2[3] = { 0 };
 	int ok = 0, stopped = 0, frozen = 0, status, i;
-	pid_t pid[3] = { -1, -1, -1 };
+	pid_t pid[4] = { -1, -1, -1, -1 };
 	char buf[16];
 
 	mkdir(root, 0755);
-	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755)) {
+	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755) || mkdir(vdir, 0755)) {
 		CHECK(0, "park: frozen cgroup: no cgroup2 (%s)", strerror(errno));
 		return;
 	}
 	n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	n[0] = n[1] = 0;
+	n[0] = n[1] = n[2] = n[3] = n[4] = 0;
 	pid[0] = fork();
 	if (pid[0] == 0)
 		freeze_counter("kwfrz-done", &n[0]);
@@ -3916,33 +3998,135 @@ static void park_freeze_check(void)
 	snprintf(buf, sizeof(buf), "%d", pid[1]);
 	if (cg_set(dir, "cgroup.procs", buf) || freeze_wait(dir))
 		goto out;
+	/* The vfork pair: its parent moves to the cgroup (n[4]) before it vforks. */
+	pid[3] = fork();
+	if (pid[3] == 0) {
+		while (!n[4])
+			usleep(1000);
+		freeze_vfork(&n[2]);
+	}
+	snprintf(buf, sizeof(buf), "%d", pid[3]);
+	if (cg_set(vdir, "cgroup.procs", buf))
+		goto out;
+	n[4] = 1;
+	for (i = 0; i < 5000 && !n[2]; i++)
+		usleep(1000);
+	if (!n[2] || cg_set(vdir, "cgroup.freeze", "1") || freeze_wait(vdir))
+		goto out;
 	ok = 1;
 	n1[1] = n[1];
+	n1[2] = n[2];
 	park_cycle(&failed);
 	/* A frozen task that left its trap and missed the park would run meanwhile. */
 	sleep(1);
 	n2[0] = n[0];
 	n2[1] = n[1];
-	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1");
+	n2[2] = n[2];
+	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1") &&
+		 file_has("/tmp/kwtest-cg/vfork/cgroup.events", "frozen 1");
 out:
-	for (i = 0; i < 3; i++) {
+	/* The vfork child goes to init once its parent dies: reaped here when kwtest is init. */
+	if (n[3])
+		kill(n[3], SIGKILL);
+	for (i = 0; i < 4; i++) {
 		if (pid[i] > 0) {
 			kill(pid[i], SIGKILL);
 			waitpid(pid[i], &status, 0);
 		}
 	}
+	if (n[3])
+		waitpid(n[3], &status, 0);
+	rmdir(vdir);
 	rmdir(dir);
 	umount(root);
 	if (!ok)
 		CHECK(0, "park: frozen cgroup: could not freeze the children");
 	else
 		CHECK(!done.result && failed.result == -EBUSY && stopped && frozen && n1[0] == n0 &&
-		      n2[0] == n1[0] && n2[1] == n1[1],
+		      n2[0] == n1[0] && n2[1] == n1[1] && n2[2] == n1[2],
 		      "park: frozen cgroup: a cycle that completes (result %d) and one that fails (result %d, "
-		      "blocker %s): frozen counts moved by %lu, %lu and %lu (want 0), cgroup %s",
+		      "blocker %s): frozen counts moved by %lu, %lu and %lu, the vfork child's by %lu "
+		      "(want 0), cgroups %s",
 		      done.result, failed.result, failed.blocker, n1[0] - n0, n2[0] - n1[0], n2[1] - n1[1],
-		      frozen ? "frozen" : "NOT frozen");
+		      n2[2] - n1[2], frozen ? "frozen" : "NOT frozen");
 	munmap((void *)n, 4096);
+}
+
+/*
+ * A vfork child as a PATH search runs it: an execve that fails, then a
+ * 1 ms sleep, over and over, counting rounds in shared[0]. Once it sees
+ * shared[1] (a park cycle is about to be requested) it goes on for 200 ms
+ * more and exits. Only its own frame, below its parent's, is written.
+ */
+static __attribute__((noreturn)) void park_vfork_child(volatile int *shared)
+{
+	static const struct timespec ms = { 0, 1000000 };
+	char *const argv[] = { "kwtest-vfork", NULL };
+	double end = mono() + 5;
+
+	for (;;) {
+		execve("/nonexistent/kwtest-vfork", argv, argv + 1);
+		nanosleep(&ms, NULL);
+		shared[0]++;
+		if (shared[1] == 1) {
+			shared[1] = 2;
+			end = mono() + 0.2;
+		}
+		if (mono() > end)
+			_exit(0);
+	}
+}
+
+/*
+ * A vfork child parks only once it has exec'd or exited (park.c): until
+ * then its parent sleeps in wait_for_vfork_done(), where it cannot park,
+ * so a child parked meanwhile kept it there until the cycle failed with
+ * -EBUSY after 2 s. A cycle requested while the child runs must complete.
+ */
+static void park_vfork_check(void)
+{
+	struct park_info p = { 0 };
+	volatile int *shared;
+	int status = -1, started, cycled, n0, n1, i;
+	double t0, ms;
+	pid_t pid;
+
+	shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	shared[0] = shared[1] = 0;
+	pid = fork();
+	if (pid == 0) {
+		pid_t child;
+		int st = -1;
+
+		prctl(PR_SET_NAME, "kwvfork");
+		child = vfork();
+		if (child == 0)
+			park_vfork_child(shared);
+		if (child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st))
+			_exit(0);
+		_exit(1);
+	}
+	for (i = 0; i < 5000 && !shared[0]; i++)
+		usleep(1000);
+	started = shared[0] > 0;
+	n0 = shared[0];
+	shared[1] = 1;
+	t0 = mono();
+	cycled = started && !park_cycle(&p);
+	ms = (mono() - t0) * 1000;
+	n1 = shared[0];
+	waitpid(pid, &status, 0);
+	if (!started)
+		CHECK(0, "park: vfork: the vfork child did not start");
+	else if (!cycled)
+		CHECK(0, "park: vfork: the cycle did not finish (/proc/kwpark)");
+	else
+		CHECK(!p.result && WIFEXITED(status) && !WEXITSTATUS(status),
+		      "park: vfork: a cycle requested while a vfork child runs: result %d (blocker %s) after "
+		      "%.0f ms, %d rounds of the child during it, child and parent %s",
+		      p.result, p.blocker, ms, n1 - n0,
+		      WIFEXITED(status) && !WEXITSTATUS(status) ? "exited 0" : "FAILED");
+	munmap((void *)shared, 4096);
 }
 
 /*
@@ -5365,9 +5549,9 @@ static long cpu_list_count(const char *path)
 
 /*
  * The kernel brings the other CPUs up after boot, the first time CPU 0
- * idles for 20 ms (arch/wasm/kernel/smp.c), and kwtest as rdinit keeps it
- * busy: without this wait every SMP check below would see one CPU and be
- * skipped. Sleep (CPU 0 idle) until the tasks' CPUs (the affinity mask,
+ * idles for 20 ms or a second after init starts (arch/wasm/kernel/smp.c),
+ * and kwtest as rdinit keeps it busy: without this wait the first SMP
+ * checks below would see one CPU and be skipped. Sleep (CPU 0 idle) until the tasks' CPUs (the affinity mask,
  * which sysconf() counts) are all the present ones. Not with nosmp or
  * maxcpus=, which can keep CPUs offline (kwtty's wait_cpus() has the same
  * rule, and also knows that maxcpus=NR_CPUS means no limit).
@@ -5578,6 +5762,7 @@ int main(int argc, char **argv)
 	fb_checks();
 	park_checks();
 	park_freeze_check();
+	park_vfork_check();
 	smp_checks();
 	cpuset_fork_checks();
 	lse_smp_checks();
